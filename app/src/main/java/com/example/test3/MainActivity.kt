@@ -143,6 +143,69 @@ class DetectionOverlayView(context: android.content.Context) : View(context) {
     }
 }
 
+// Letterbox padding function for YOLO input preprocessing
+private fun createLetterboxBitmap(originalBitmap: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
+    val originalWidth = originalBitmap.width
+    val originalHeight = originalBitmap.height
+    
+    Log.d("Letterbox", "Original: ${originalWidth}x${originalHeight}, Target: ${targetWidth}x${targetHeight}")
+    
+    // Calculate scaling factor to fit the image within target dimensions while maintaining aspect ratio
+    val scale = minOf(targetWidth.toFloat() / originalWidth, targetHeight.toFloat() / originalHeight)
+    
+    val scaledWidth = (originalWidth * scale).toInt()
+    val scaledHeight = (originalHeight * scale).toInt()
+    
+    Log.d("Letterbox", "Scale: $scale, Scaled: ${scaledWidth}x${scaledHeight}")
+    
+    // Scale the image
+    val scaledBitmap = Bitmap.createScaledBitmap(originalBitmap, scaledWidth, scaledHeight, true)
+    
+    // Debug: Check if the scaled bitmap has valid pixels
+    val scaledTestPixels = IntArray(10)
+    scaledBitmap.getPixels(scaledTestPixels, 0, 10, 0, 0, 10, 1)
+    Log.d("Letterbox", "Scaled test pixels: ${scaledTestPixels.slice(0..9).toList()}")
+    
+    // Create a new bitmap with target dimensions and fill with black (padding)
+    val letterboxedBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(letterboxedBitmap)
+    canvas.drawColor(Color.BLACK) // Fill with black padding
+    
+    // Calculate position to center the scaled image
+    val left = (targetWidth - scaledWidth) / 2
+    val top = (targetHeight - scaledHeight) / 2
+    
+    Log.d("Letterbox", "Position: left=$left, top=$top")
+    
+    // Create a Paint object for drawing
+    val paint = Paint().apply {
+        isAntiAlias = true
+        isFilterBitmap = true
+    }
+    
+    // Draw the scaled image centered on the canvas
+    canvas.drawBitmap(scaledBitmap, left.toFloat(), top.toFloat(), paint)
+    
+    // Debug: Check if the canvas drawing worked
+    Log.d("Letterbox", "Canvas drawing completed. Checking result...")
+    
+    // Debug: Check if the letterboxed bitmap has valid pixels
+    // Check the top-left corner (should be black padding)
+    val testPixelsTopLeft = IntArray(10)
+    letterboxedBitmap.getPixels(testPixelsTopLeft, 0, 10, 0, 0, 10, 1)
+    Log.d("Letterbox", "Letterboxed test pixels (top-left): ${testPixelsTopLeft.slice(0..9).toList()}")
+    
+    // Check the center area (should have image data)
+    val testPixelsCenter = IntArray(10)
+    letterboxedBitmap.getPixels(testPixelsCenter, 0, 10, left, top, 10, 1)
+    Log.d("Letterbox", "Letterboxed test pixels (center): ${testPixelsCenter.slice(0..9).toList()}")
+    
+    // Recycle the scaled bitmap
+    scaledBitmap.recycle()
+    
+    return letterboxedBitmap
+}
+
 // Non-Maximum Suppression function
 private fun applyNMS(detections: List<Detection>, iouThreshold: Float): List<Detection> {
     if (detections.isEmpty()) return emptyList()
@@ -156,7 +219,15 @@ private fun applyNMS(detections: List<Detection>, iouThreshold: Float): List<Det
         
         // Check if this detection overlaps significantly with any already selected detection
         for (selected in selectedDetections) {
-            if (calculateIoU(detection.boundingBox, selected.boundingBox) > iouThreshold) {
+            val iou = calculateIoU(detection.boundingBox, selected.boundingBox)
+            
+            // More aggressive NMS: if same class and high overlap, reject
+            if (detection.className == selected.className && iou > iouThreshold) {
+                shouldAdd = false
+                break
+            }
+            // If different classes but still high overlap, use even stricter threshold
+            else if (iou > iouThreshold * 0.5f) {
                 shouldAdd = false
                 break
             }
@@ -213,8 +284,8 @@ class MainActivity : ComponentActivity() {
         private const val MODEL_HEIGHT = 640
         private const val INPUT_NAME = "images"
         private const val OUTPUT_NAME = "output0" // From Netron
-        private const val CONFIDENCE_THRESHOLD = 0.5f // Adjust as needed
-        private const val IOU_THRESHOLD = 0.45f // For non-maximum suppression
+        private const val CONFIDENCE_THRESHOLD = 0.7f // Increased threshold
+        private const val IOU_THRESHOLD = 0.2f // More aggressive NMS filtering
         // TODO: Replace with your actual class names in the correct order
         private val CLASS_NAMES = listOf(
             "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
@@ -387,6 +458,9 @@ class MainActivity : ComponentActivity() {
 
                             var currentBitmap = originalBitmap // Start with the original bitmap
 
+                            // Debug: Check original bitmap from camera
+                            Log.d(TAG, "Original bitmap: ${currentBitmap.width}x${currentBitmap.height}, config: ${currentBitmap.config}")
+
                             if (session != null && ortEnv != null && isModelLoadedState) {
                                 Log.d(TAG, "Conditions met for inference. Attempting to create input tensor.")
                                 var inputTensor: OnnxTensor? = null
@@ -399,32 +473,70 @@ class MainActivity : ComponentActivity() {
                                     }
                                     currentBitmap = rotatedBitmap
                                     Log.d(TAG, "Bitmap rotated.")
+                                    
+                                    // Debug: Check rotated bitmap
+                                    Log.d(TAG, "Rotated bitmap: ${currentBitmap.width}x${currentBitmap.height}, config: ${currentBitmap.config}")
 
-                                    // Resize to model's expected input size
-                                    val scaledBitmap = Bitmap.createScaledBitmap(currentBitmap, MODEL_WIDTH, MODEL_HEIGHT, true)
-                                    if (currentBitmap !== scaledBitmap) { // Only recycle if a new bitmap was created
+                                    // Apply letterbox padding to maintain aspect ratio
+                                    val letterboxedBitmap = createLetterboxBitmap(currentBitmap, MODEL_WIDTH, MODEL_HEIGHT)
+                                    if (currentBitmap !== letterboxedBitmap) { // Only recycle if a new bitmap was created
                                         currentBitmap.recycle()
                                     }
-                                    currentBitmap = scaledBitmap
-                                    Log.d(TAG, "Bitmap scaled.")
+                                    currentBitmap = letterboxedBitmap
+                                    Log.d(TAG, "Bitmap letterboxed.")
 
+                                    // Debug: Check bitmap properties before pixel extraction
+                                    Log.d(TAG, "Letterboxed bitmap: ${currentBitmap.width}x${currentBitmap.height}, config: ${currentBitmap.config}")
+                                    
                                     // Convert bitmap to FloatBuffer (CHW format: RRR...GGG...BBB...)
                                     val floatBuffer = FloatBuffer.allocate(3 * MODEL_WIDTH * MODEL_HEIGHT)
-
                                     val intValues = IntArray(MODEL_WIDTH * MODEL_HEIGHT)
                                     currentBitmap.getPixels(intValues, 0, MODEL_WIDTH, 0, 0, MODEL_WIDTH, MODEL_HEIGHT)
-                                    // The last bitmap in the chain (currentBitmap which is scaledBitmap) is now used for pixels and can be recycled.
+                                    Log.d(TAG, "First 10 intValues after getPixels: ${intValues.slice(0..9)}")
+                                    
+                                    val centerRow = MODEL_HEIGHT / 2
+                                    val leftPadding = (MODEL_WIDTH - rotatedBitmap.width) / 2
+                                    // Debug: Log 10 intValues from the image region of the center row (should be image, not padding)
+                                    val imageRegionStart = centerRow * MODEL_WIDTH + leftPadding
+                                    val imageRegionIntValues = intValues.slice(imageRegionStart until imageRegionStart + 10)
+                                    Log.d(TAG, "10 intValues from image region of center row: $imageRegionIntValues")
                                     currentBitmap.recycle()
                                     Log.d(TAG, "Bitmap pixels extracted and final bitmap recycled.")
 
-                                    for (i in 0 until MODEL_WIDTH * MODEL_HEIGHT) {
-                                        val pixel = intValues[i]
-                                        floatBuffer.put(((pixel shr 16 and 0xFF) / 255.0f)) // R
-                                        floatBuffer.put(((pixel shr 8 and 0xFF) / 255.0f))  // G
-                                        floatBuffer.put(((pixel and 0xFF) / 255.0f))        // B
+                                    // Fill FloatBuffer in CHW order
+                                    for (c in 0..2) { // 0=R, 1=G, 2=B
+                                        for (i in 0 until MODEL_WIDTH * MODEL_HEIGHT) {
+                                            val pixel = intValues[i]
+                                            val value = when (c) {
+                                                0 -> (pixel shr 16 and 0xFF) / 255.0f // R
+                                                1 -> (pixel shr 8 and 0xFF) / 255.0f  // G
+                                                2 -> (pixel and 0xFF) / 255.0f        // B
+                                                else -> 0f
+                                            }
+                                            floatBuffer.put(value)
+                                        }
                                     }
                                     floatBuffer.rewind()
-                                    Log.d(TAG, "FloatBuffer populated.")
+                                    Log.d(TAG, "FloatBuffer populated (CHW order).")
+                                    
+                                    // Debug: Log some pixel values to verify input is changing
+                                    val samplePixels = mutableListOf<Float>()
+                                    for (i in 0 until 10) {
+                                        samplePixels.add(floatBuffer.get(i)) // R channel in CHW order
+                                    }
+                                    floatBuffer.rewind() // Reset position
+                                    Log.d(TAG, "Sample pixel values (R channel, CHW): $samplePixels")
+                                    // Debug: Log 10 R channel values from the image region of the center row of the FloatBuffer
+                                    val imageRegionRChannel = mutableListOf<Float>()
+                                    for (i in 0 until 10) {
+                                        imageRegionRChannel.add(floatBuffer.get(centerRow * MODEL_WIDTH + leftPadding + i))
+                                    }
+                                    floatBuffer.rewind()
+                                    Log.d(TAG, "10 R channel values from image region of center row (CHW): $imageRegionRChannel")
+
+                                    // Add timestamp to verify we're processing different frames
+                                    val timestamp = System.currentTimeMillis()
+                                    Log.d(TAG, "Processing frame at timestamp: $timestamp")
 
                                     val tensorShape = longArrayOf(1L, 3L, MODEL_HEIGHT.toLong(), MODEL_WIDTH.toLong())
                                     inputTensor = OnnxTensor.createTensor(ortEnv!!, floatBuffer, tensorShape)
@@ -478,48 +590,109 @@ class MainActivity : ComponentActivity() {
                                                     val right = x + w / 2
                                                     val bottom = y + h / 2
 
-                                                    // Find the class with highest score
+                                                    // YOLO11 output format: [x, y, w, h, class_scores...]
+                                                    // Try sigmoid approach with very high threshold
                                                     var maxClassScore = 0f
                                                     var maxClassIdx = -1
+                                    
+                                                    // Calculate confidence for each class
                                                     for (j in 0 until (numElementsPerDetection - 4)) {
                                                         val rawScore = outputBuffer.get(baseIdx + 4 + j)
-                                                        val classScore = 1f / (1f + kotlin.math.exp(-rawScore)) // Sigmoid
-                                                        if (classScore > maxClassScore) {
-                                                            maxClassScore = classScore
+                                                        // Apply sigmoid with scaling to reduce extreme values
+                                                        val scaledScore = rawScore * 0.1f // Scale down raw scores
+                                                        val sigmoidScore = 1f / (1f + kotlin.math.exp(-scaledScore))
+                                                        if (sigmoidScore > maxClassScore) {
+                                                            maxClassScore = sigmoidScore
                                                             maxClassIdx = j
                                                         }
                                                     }
                                                     
                                                     // Debug: Log first few detections to understand the data
                                                     if (i < 5) {
-                                                        Log.d(TAG, "Detection $i: x=$x, y=$y, w=$w, h=$h, maxScore=$maxClassScore, classIdx=$maxClassIdx")
+                                                        val className = if (maxClassIdx >= 0 && maxClassIdx < CLASS_NAMES.size) CLASS_NAMES[maxClassIdx] else "Unknown"
+                                                        Log.d(TAG, "Detection $i: x=$x, y=$y, w=$w, h=$h, maxScore=$maxClassScore, classIdx=$maxClassIdx, class=$className")
+                                                        
+                                                        // Log raw class scores and sigmoid scores for first few classes
+                                                        if (i < 2) {
+                                                            val rawScores = mutableListOf<Float>()
+                                                            val sigmoidScores = mutableListOf<Float>()
+                                                            for (j in 0 until minOf(10, numElementsPerDetection - 4)) {
+                                                                val raw = outputBuffer.get(baseIdx + 4 + j)
+                                                                val scaled = raw * 0.1f // Scale down raw scores
+                                                                val sigmoid = 1f / (1f + kotlin.math.exp(-scaled))
+                                                                rawScores.add(raw)
+                                                                sigmoidScores.add(sigmoid)
+                                                            }
+                                                            Log.d(TAG, "Raw scores for detection $i: $rawScores")
+                                                            Log.d(TAG, "Sigmoid scores for detection $i: $sigmoidScores")
+                                                        }
                                                     }
 
+                                                    val className = if (maxClassIdx >= 0 && maxClassIdx < CLASS_NAMES.size) CLASS_NAMES[maxClassIdx] else "Unknown"
+                                                    
+                                                    // Special handling for person detections - be extra strict
+                                                    val personThreshold = if (className == "person") 0.6f else CONFIDENCE_THRESHOLD
+                                                    
                                                     // Only add detections with confidence above threshold and reasonable coordinates
-                                                    if (maxClassScore > CONFIDENCE_THRESHOLD && 
+                                                    if (maxClassScore > personThreshold && 
                                                         left >= 0 && top >= 0 && right <= MODEL_WIDTH && bottom <= MODEL_HEIGHT &&
-                                                        w > 10 && h > 10) { // Filter out very small boxes
-                                                        val className = if (maxClassIdx >= 0 && maxClassIdx < CLASS_NAMES.size) CLASS_NAMES[maxClassIdx] else "Unknown"
-                                                        detections.add(
-                                                            Detection(
-                                                                RectF(left, top, right, bottom),
-                                                                className,
-                                                                maxClassScore
+                                                        w > 10 && h > 10 && // Minimum size for any detection
+                                                        w < MODEL_WIDTH * 0.9 && h < MODEL_HEIGHT * 0.9 && // Maximum size limits
+                                                        w / h > 0.1 && w / h < 10.0) { // Reasonable aspect ratios
+                                                        
+                                                        // Additional check: person detections should be in reasonable locations
+                                                        val isReasonablePersonLocation = if (className == "person") {
+                                                            // Don't detect people in the very top or bottom of the image
+                                                            top > 20 && bottom < MODEL_HEIGHT - 20 &&
+                                                            // Don't detect people that are too small relative to image
+                                                            w > MODEL_WIDTH * 0.03 && h > MODEL_HEIGHT * 0.05
+                                                        } else true
+                                                        
+                                                        if (isReasonablePersonLocation) {
+                                                            detections.add(
+                                                                Detection(
+                                                                    RectF(left, top, right, bottom),
+                                                                    className,
+                                                                    maxClassScore
+                                                                )
                                                             )
-                                                        )
+                                                        }
                                                     }
+                                                }
+                                                
+                                                Log.d(TAG, "Raw detections before filtering: ${detections.size}")
+                                                if (detections.isNotEmpty()) {
+                                                    val personDetections = detections.filter { it.className == "person" }
+                                                    Log.d(TAG, "Person detections: ${personDetections.size}, confidences: ${personDetections.map { String.format("%.3f", it.confidence) }}")
                                                 }
                                                 
                                                 // Apply Non-Maximum Suppression to reduce duplicate detections
                                                 val filteredDetections = applyNMS(detections, IOU_THRESHOLD)
+                                                Log.d(TAG, "Detections after NMS: ${filteredDetections.size}")
+                                                
                                                 if (filteredDetections.isNotEmpty()) {
-                                                    Log.d(TAG, "Filtered detections (${filteredDetections.size}): $filteredDetections")
+                                                    Log.d(TAG, "Final detections: ${filteredDetections.map { "${it.className}(${String.format("%.2f", it.confidence)})" }}")
                                                     
-                                                    // Update overlay with detections
+                                                    // Scale detections from model space to camera preview space
+                                                    val scaledDetections = filteredDetections.map { detection ->
+                                                        val scaleX = previewView?.width?.toFloat()?.div(MODEL_WIDTH) ?: 1f
+                                                        val scaleY = previewView?.height?.toFloat()?.div(MODEL_HEIGHT) ?: 1f
+                                                        
+                                                        val scaledBoundingBox = RectF(
+                                                            detection.boundingBox.left * scaleX,
+                                                            detection.boundingBox.top * scaleY,
+                                                            detection.boundingBox.right * scaleX,
+                                                            detection.boundingBox.bottom * scaleY
+                                                        )
+                                                        
+                                                        Detection(scaledBoundingBox, detection.className, detection.confidence)
+                                                    }
+                                                    
+                                                    // Update overlay with scaled detections
                                                     overlayView?.updateDetections(
-                                                        filteredDetections,
-                                                        MODEL_WIDTH,
-                                                        MODEL_HEIGHT
+                                                        scaledDetections,
+                                                        previewView?.width ?: MODEL_WIDTH,
+                                                        previewView?.height ?: MODEL_HEIGHT
                                                     )
                                                 } else {
                                                      Log.d(TAG, "No detections met confidence threshold $CONFIDENCE_THRESHOLD from $numDetectionsOutput potentials.")
@@ -527,8 +700,8 @@ class MainActivity : ComponentActivity() {
                                                     // Clear overlay when no detections
                                                     overlayView?.updateDetections(
                                                         emptyList(),
-                                                        MODEL_WIDTH,
-                                                        MODEL_HEIGHT
+                                                        previewView?.width ?: MODEL_WIDTH,
+                                                        previewView?.height ?: MODEL_HEIGHT
                                                     )
                                                 }
                                             }
